@@ -110,29 +110,29 @@ jobs:
           OLD_PATH=$(echo "$OLD_PKG" | tr '.' '/')
           NEW_PATH=$(echo "$NEW_PKG" | tr '.' '/')
 
-          echo "== Step 1: Moving Kotlin/Java source directories =="
+          echo "== Step 1: Moving source directories (java, kotlin, aidl, ...) =="
+          # Finds every directory app/src/<anything>/<old/package/path> (java, kotlin, aidl, test, androidTest, ...)
           MOVED_ANY=0
-          for SRC_ROOT in \
-            app/src/main/kotlin app/src/main/java \
-            app/src/test/kotlin app/src/test/java \
-            app/src/androidTest/kotlin app/src/androidTest/java
-          do
-            OLD_DIR="$SRC_ROOT/$OLD_PATH"
-            if [ -d "$OLD_DIR" ]; then
-              NEW_DIR="$SRC_ROOT/$NEW_PATH"
-              echo "Moving: $OLD_DIR -> $NEW_DIR"
-              mkdir -p "$(dirname "$NEW_DIR")"
-              mv "$OLD_DIR" "$NEW_DIR"
-              MOVED_ANY=1
-
-              # Remove parent folders left empty by the move
-              OLD_PARENT=$(dirname "$OLD_DIR")
-              while [ "$OLD_PARENT" != "$SRC_ROOT" ] && [ -d "$OLD_PARENT" ] && [ -z "$(ls -A "$OLD_PARENT")" ]; do
-                rmdir "$OLD_PARENT"
-                OLD_PARENT=$(dirname "$OLD_PARENT")
-              done
+          while IFS= read -r OLD_DIR; do
+            [ -z "$OLD_DIR" ] && continue
+            SRC_ROOT="${OLD_DIR%/$OLD_PATH}"
+            NEW_DIR="$SRC_ROOT/$NEW_PATH"
+            if [ -e "$NEW_DIR" ]; then
+              echo "::error::Target directory already exists: $NEW_DIR"
+              exit 1
             fi
-          done
+            echo "Moving: $OLD_DIR -> $NEW_DIR"
+            mkdir -p "$(dirname "$NEW_DIR")"
+            mv "$OLD_DIR" "$NEW_DIR"
+            MOVED_ANY=1
+
+            # Remove parent folders left empty by the move
+            OLD_PARENT=$(dirname "$OLD_DIR")
+            while [ "$OLD_PARENT" != "$SRC_ROOT" ] && [ -d "$OLD_PARENT" ] && [ -z "$(ls -A "$OLD_PARENT")" ]; do
+              rmdir "$OLD_PARENT"
+              OLD_PARENT=$(dirname "$OLD_PARENT")
+            done
+          done < <(find app/src -type d -path "*/$OLD_PATH" -prune)
 
           if [ "$MOVED_ANY" -eq 0 ]; then
             echo "::warning::No '$OLD_PATH' source directory found - doing text replacement only."
@@ -144,7 +144,7 @@ jobs:
           FILE_LIST=$(grep -rlF "$OLD_PKG" \
             --include="*.kt" --include="*.java" --include="*.xml" \
             --include="*.gradle" --include="*.gradle.kts" \
-            --include="*.properties" --include="*.json" --include="*.pro" \
+            --include="*.properties" --include="*.json" --include="*.pro" --include="*.aidl" \
             --include="*.h" --include="*.hpp" --include="*.c" --include="*.cpp" \
             --exclude-dir=.git --exclude-dir=.gradle --exclude-dir=build \
             . || true)
@@ -165,7 +165,7 @@ jobs:
           REMAINING=$(grep -rlF "$OLD_PKG" \
             --include="*.kt" --include="*.java" --include="*.xml" \
             --include="*.gradle" --include="*.gradle.kts" \
-            --include="*.properties" --include="*.json" --include="*.pro" \
+            --include="*.properties" --include="*.json" --include="*.pro" --include="*.aidl" \
             --include="*.h" --include="*.hpp" --include="*.c" --include="*.cpp" \
             --exclude-dir=.git --exclude-dir=.gradle --exclude-dir=build \
             . || true)
