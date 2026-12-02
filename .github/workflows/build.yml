@@ -1,8 +1,20 @@
-# Builds TwinnDroid and runs the unit tests on every push and pull request,
-# so a broken change shows up before it gets merged.
+# TwinnDroid CI + debug APK release.
 #
-# It deliberately doesn't upload the APK anywhere: the only official downloads
-# are the signed builds on the Releases page.
+# 1) CI (push to main / pull request): builds the debug APK, runs the unit tests and lint,
+#    so a broken change shows up before it gets merged. Nothing is uploaded.
+#
+# 2) Release (manual: Actions -> Build -> Run workflow): renames the package, builds the
+#    debug APK and publishes it to GitHub Releases. No secrets or keystore are needed:
+#    Gradle signs debug builds with the automatic debug key.
+#
+# Package rename: the old -> new replacement happens only inside this run's
+# temporary checkout. Nothing is committed or pushed, so your repo is untouched.
+# "old_package_name" must be the package your sources / namespace / applicationId use today.
+#
+# Build error log: if the release build fails, a sanitized text file
+# (build-error-log.txt) is uploaded as a run artifact. The build really uses the
+# NEW package name, but in that txt every NEW package reference (dotted,
+# slash path and JNI underscore forms) is rewritten back to the OLD package name.
 name: Build
 
 on:
@@ -10,18 +22,31 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      old_package_name:
+        description: 'Old package name (current applicationId / namespace, case-sensitive)'
+        required: true
+        type: string
+      new_package_name:
+        description: 'New package name (e.g. com.example.newapp, case-sensitive)'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  APP_NAME: TwinnDroid
 
 jobs:
+  # ---------------------------------------------------------------- CI ----
   build:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: build-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
 
@@ -41,3 +66,224 @@ jobs:
       - name: Lint
         run: ./gradlew --no-daemon lintDebug
         continue-on-error: true
+
+  # ------------------------------------------------------------ Release ----
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    name: Rename package & release debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Validate & Apply Package Rename
+        env:
+          OLD_PKG: ${{ inputs.old_package_name }}
+          NEW_PKG: ${{ inputs.new_package_name }}
+        run: |
+          set -e
+
+          echo "== Validating package names =="
+          PKG_REGEX='^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$'
+
+          if [[ ! "$OLD_PKG" =~ $PKG_REGEX ]]; then
+            echo "::error::OLD package name '$OLD_PKG' is not a valid format (e.g. com.example.app)"
+            exit 1
+          fi
+          if [[ ! "$NEW_PKG" =~ $PKG_REGEX ]]; then
+            echo "::error::NEW package name '$NEW_PKG' is not a valid format (e.g. com.example.app)"
+            exit 1
+          fi
+          if [ "$OLD_PKG" == "$NEW_PKG" ]; then
+            echo "::error::OLD and NEW package names must differ."
+            exit 1
+          fi
+
+          echo "Renaming package: $OLD_PKG -> $NEW_PKG"
+
+          OLD_PATH=$(echo "$OLD_PKG" | tr '.' '/')
+          NEW_PATH=$(echo "$NEW_PKG" | tr '.' '/')
+
+          echo "== Step 1: Moving Kotlin/Java source directories =="
+          MOVED_ANY=0
+          for SRC_ROOT in \
+            app/src/main/kotlin app/src/main/java \
+            app/src/test/kotlin app/src/test/java \
+            app/src/androidTest/kotlin app/src/androidTest/java
+          do
+            OLD_DIR="$SRC_ROOT/$OLD_PATH"
+            if [ -d "$OLD_DIR" ]; then
+              NEW_DIR="$SRC_ROOT/$NEW_PATH"
+              echo "Moving: $OLD_DIR -> $NEW_DIR"
+              mkdir -p "$(dirname "$NEW_DIR")"
+              mv "$OLD_DIR" "$NEW_DIR"
+              MOVED_ANY=1
+
+              # Remove parent folders left empty by the move
+              OLD_PARENT=$(dirname "$OLD_DIR")
+              while [ "$OLD_PARENT" != "$SRC_ROOT" ] && [ -d "$OLD_PARENT" ] && [ -z "$(ls -A "$OLD_PARENT")" ]; do
+                rmdir "$OLD_PARENT"
+                OLD_PARENT=$(dirname "$OLD_PARENT")
+              done
+            fi
+          done
+
+          if [ "$MOVED_ANY" -eq 0 ]; then
+            echo "::warning::No '$OLD_PATH' source directory found - doing text replacement only."
+          fi
+
+          echo "== Step 2: Replacing text references across the repo =="
+          # grep -F = fixed string, so '.' is not treated as a regex wildcard.
+          # Case-sensitive: Task and task are different.
+          FILE_LIST=$(grep -rlF "$OLD_PKG" \
+            --include="*.kt" --include="*.java" --include="*.xml" \
+            --include="*.gradle" --include="*.gradle.kts" \
+            --include="*.properties" --include="*.json" --include="*.pro" \
+            --include="*.h" --include="*.hpp" --include="*.c" --include="*.cpp" \
+            --exclude-dir=.git --exclude-dir=.gradle --exclude-dir=build \
+            . || true)
+
+          if [ -z "$FILE_LIST" ]; then
+            echo "No text references found (a directory move alone may be enough)."
+          else
+            echo "Replacing in:"
+            echo "$FILE_LIST"
+            OLD_ESCAPED=$(printf '%s' "$OLD_PKG" | sed 's/[.[\*^$/]/\\&/g')
+            NEW_ESCAPED=$(printf '%s' "$NEW_PKG" | sed 's/[.[\*^$/]/\\&/g')
+            echo "$FILE_LIST" | while IFS= read -r f; do
+              sed -i "s/$OLD_ESCAPED/$NEW_ESCAPED/g" "$f"
+            done
+          fi
+
+          echo "== Step 3: Verify no old package name remains =="
+          REMAINING=$(grep -rlF "$OLD_PKG" \
+            --include="*.kt" --include="*.java" --include="*.xml" \
+            --include="*.gradle" --include="*.gradle.kts" \
+            --include="*.properties" --include="*.json" --include="*.pro" \
+            --include="*.h" --include="*.hpp" --include="*.c" --include="*.cpp" \
+            --exclude-dir=.git --exclude-dir=.gradle --exclude-dir=build \
+            . || true)
+
+          if [ -n "$REMAINING" ]; then
+            echo "::error::Old package name '$OLD_PKG' still present - stopping build:"
+            echo "$REMAINING"
+            exit 1
+          fi
+
+          LEFTOVER_DIRS=$(find app/src -type d -path "*/$OLD_PATH" 2>/dev/null || true)
+          if [ -n "$LEFTOVER_DIRS" ]; then
+            echo "::error::Old package source directories still exist:"
+            echo "$LEFTOVER_DIRS"
+            exit 1
+          fi
+
+          echo "Done: '$OLD_PKG' -> '$NEW_PKG', no references left."
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          # pipefail (via shell: bash) keeps gradle's exit code through tee
+          ./gradlew --no-daemon assembleDebug --stacktrace 2>&1 | tee -a "$RUNNER_TEMP/build-raw.log"
+
+      - name: Locate debug APK
+        id: apk
+        run: |
+          APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "::error::No debug APK found in app/build/outputs/apk/debug"
+            exit 1
+          fi
+          cp "$APK" "${APP_NAME}-debug.apk"
+          ls -lh "${APP_NAME}-debug.apk"
+          echo "file=${APP_NAME}-debug.apk" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "${APP_NAME}-debug.apk" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.apk.outputs.file }}
+          tag_name: release-${{ github.run_number }}
+          name: ${{ env.APP_NAME }} v${{ github.run_number }}
+          body: |
+            Debug APK.
+
+            Package name: `${{ inputs.new_package_name }}` (previously `${{ inputs.old_package_name }}`)
+            Build: #${{ github.run_number }}
+            Commit: `${{ github.sha }}`
+            SHA-256: `${{ steps.apk.outputs.sha256 }}`
+
+            Download: ${{ steps.apk.outputs.file }}
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ---- Build error log (runs only when a previous step failed) ----------
+      # The build used the NEW package name. This step rewrites every NEW package
+      # reference back to the OLD one, so the txt you share shows the old name.
+      - name: Prepare error log (shows OLD package name)
+        if: failure()
+        shell: bash
+        env:
+          OLD_PKG: ${{ inputs.old_package_name }}
+          NEW_PKG: ${{ inputs.new_package_name }}
+        run: |
+          set +e
+          RAW="$RUNNER_TEMP/build-raw.log"
+          OUT="build-error-log.txt"
+
+          esc() { printf '%s' "$1" | sed 's/[.[\*^$/]/\\&/g'; }
+
+          N_DOT=$(esc "$NEW_PKG");                          O_DOT=$(esc "$OLD_PKG")
+          N_SL=$(esc "$(printf '%s' "$NEW_PKG" | tr . /)"); O_SL=$(esc "$(printf '%s' "$OLD_PKG" | tr . /)")
+          N_US=$(esc "$(printf '%s' "$NEW_PKG" | tr . _)"); O_US=$(esc "$(printf '%s' "$OLD_PKG" | tr . _)")
+
+          {
+            echo "=== ${APP_NAME} Build - ERROR LOG ==="
+            echo "Run: #${{ github.run_number }}   Commit: ${{ github.sha }}"
+            echo "Package: $OLD_PKG"
+            echo "========================================="
+            echo
+            if [ -s "$RAW" ]; then
+              sed -e "s/$N_DOT/$O_DOT/g" -e "s/$N_SL/$O_SL/g" -e "s/$N_US/$O_US/g" "$RAW"
+            else
+              echo "(No build output captured - the failure happened in an earlier step."
+              echo " Open the run's step log on GitHub and copy the red error lines.)"
+            fi
+          } > "$OUT"
+
+          rm -f "$RAW"
+          echo "Error log ready: $(wc -l < "$OUT") lines"
+
+          {
+            echo "### Build failed - last 60 lines (package shown as $OLD_PKG)"
+            echo '```'
+            tail -n 60 "$OUT"
+            echo '```'
+            echo "Full log: download the **build-error-log** artifact below."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload error log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-error-log
+          path: build-error-log.txt
+          if-no-files-found: warn
+          retention-days: 7
